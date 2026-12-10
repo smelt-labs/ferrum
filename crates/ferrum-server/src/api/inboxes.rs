@@ -403,7 +403,7 @@ async fn get_inbox(
     auth: AuthUser,
     Path((account_id, id)): Path<(i32, i32)>,
 ) -> AppResult<Json<InboxView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
 
     let inbox = sqlx::query_as::<_, Inbox>(
         "SELECT * FROM inboxes WHERE id = $1 AND account_id = $2",
@@ -413,6 +413,21 @@ async fn get_inbox(
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Inbox not found".to_string()))?;
+
+    if UserRole::from_i32(au.role) != UserRole::Administrator {
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2)",
+        )
+        .bind(inbox.id)
+        .bind(auth.user.id)
+        .fetch_one(&state.db)
+        .await?;
+        if !is_member {
+            return Err(AppError::Forbidden(
+                "You do not have access to this inbox".to_string(),
+            ));
+        }
+    }
 
     let view = build_inbox_view(&state.db, inbox).await?;
     Ok(Json(view))

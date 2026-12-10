@@ -1,4 +1,5 @@
 use crate::api::auth::{ensure_account_member, AuthUser};
+use crate::api::conversations::ensure_conversation_access;
 use crate::state::AppState;
 use axum::{
     extract::{FromRequest, Multipart, Path, Query, Request, State},
@@ -202,7 +203,7 @@ pub async fn create_message_internal(
     }
 
     for att in params.attachments {
-        let safe_name: String = att
+        let mut safe_name: String = att
             .file_name
             .chars()
             .map(|c| {
@@ -213,6 +214,9 @@ pub async fn create_message_internal(
                 }
             })
             .collect();
+        while safe_name.contains("..") {
+            safe_name = safe_name.replace("..", "_");
+        }
         let safe_name = if safe_name.is_empty() {
             "file".to_string()
         } else {
@@ -372,16 +376,11 @@ async fn list_messages(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Query(query): Query<ListMessagesQuery>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
 
-    let conv = sqlx::query_as::<_, Conversation>(
-        "SELECT * FROM conversations WHERE account_id = $1 AND display_id = $2",
-    )
-    .bind(account_id)
-    .bind(display_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let rows = match (query.before, query.after) {
         (Some(before), Some(after)) => {
@@ -503,7 +502,16 @@ fn parse_message_type(v: Option<&Value>) -> AppResult<MessageType> {
             let i = n
                 .as_i64()
                 .ok_or_else(|| AppError::UnprocessableEntity("Invalid message_type".to_string()))?;
-            Ok(MessageType::from_i32(i as i32))
+            match i {
+                0 => Ok(MessageType::Incoming),
+                1 => Ok(MessageType::Outgoing),
+                2 => Ok(MessageType::Activity),
+                3 => Ok(MessageType::Template),
+                _ => Err(AppError::UnprocessableEntity(format!(
+                    "Invalid message_type: {}",
+                    i
+                ))),
+            }
         }
         Some(Value::String(s)) => MessageType::from_str_or_int(s).ok_or_else(|| {
             AppError::UnprocessableEntity(format!("Invalid message_type: {}", s))
@@ -520,16 +528,11 @@ async fn create_message(
     Path((account_id, display_id)): Path<(i32, i32)>,
     req: Request,
 ) -> AppResult<Json<MessageView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
 
-    let conv = sqlx::query_as::<_, Conversation>(
-        "SELECT * FROM conversations WHERE account_id = $1 AND display_id = $2",
-    )
-    .bind(account_id)
-    .bind(display_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let is_multipart = req
         .headers()
@@ -675,16 +678,11 @@ async fn update_message_status(
     Path((account_id, display_id, id)): Path<(i32, i32, i32)>,
     Json(payload): Json<UpdateMessageStatusRequest>,
 ) -> AppResult<Json<MessageView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
 
-    let conv = sqlx::query_as::<_, Conversation>(
-        "SELECT * FROM conversations WHERE account_id = $1 AND display_id = $2",
-    )
-    .bind(account_id)
-    .bind(display_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let channel_type: String =
         sqlx::query_scalar("SELECT channel_type FROM inboxes WHERE id = $1")
@@ -751,16 +749,11 @@ async fn delete_message(
     auth: AuthUser,
     Path((account_id, display_id, id)): Path<(i32, i32, i32)>,
 ) -> AppResult<Json<MessageView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
 
-    let conv = sqlx::query_as::<_, Conversation>(
-        "SELECT * FROM conversations WHERE account_id = $1 AND display_id = $2",
-    )
-    .bind(account_id)
-    .bind(display_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let _existing = sqlx::query_as::<_, Message>(
         "SELECT * FROM messages WHERE id = $1 AND conversation_id = $2 AND account_id = $3",

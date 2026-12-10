@@ -1,4 +1,4 @@
-use crate::api::auth::{ensure_account_member, AuthUser};
+use crate::api::auth::{ensure_account_admin, ensure_account_member, AuthUser};
 use crate::api::labels::{get_entity_labels, sync_entity_labels};
 use crate::api::messages::{build_message_view, create_message_internal, CreateMessageParams};
 use crate::state::AppState;
@@ -518,6 +518,35 @@ async fn create_conversation(
         return Err(AppError::NotFound("Contact not found".to_string()));
     }
 
+    if let Some(assignee_id) = payload.assignee_id {
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM account_users WHERE account_id = $1 AND user_id = $2",
+        )
+        .bind(account_id)
+        .bind(assignee_id)
+        .fetch_optional(&state.db)
+        .await?;
+        if exists.is_none() {
+            return Err(AppError::UnprocessableEntity(
+                "Assignee does not belong to this account".to_string(),
+            ));
+        }
+    }
+
+    if let Some(team_id) = payload.team_id {
+        let exists: Option<i32> =
+            sqlx::query_scalar("SELECT id FROM teams WHERE id = $1 AND account_id = $2")
+                .bind(team_id)
+                .bind(account_id)
+                .fetch_optional(&state.db)
+                .await?;
+        if exists.is_none() {
+            return Err(AppError::UnprocessableEntity(
+                "Team does not belong to this account".to_string(),
+            ));
+        }
+    }
+
     let status = match payload.status.as_deref() {
         Some(s) => ConversationStatus::from_str_opt(s).ok_or_else(|| {
             AppError::UnprocessableEntity(format!("Invalid status: {}", s))
@@ -848,13 +877,40 @@ async fn find_conv_by_display_id(
     .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))
 }
 
+pub async fn ensure_conversation_access(
+    db: &PgPool,
+    account_id: i32,
+    display_id: i32,
+    user_id: i32,
+    role: i32,
+) -> AppResult<Conversation> {
+    let conv = find_conv_by_display_id(db, account_id, display_id).await?;
+    if UserRole::from_i32(role) != UserRole::Administrator {
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2)",
+        )
+        .bind(conv.inbox_id)
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+        if !is_member {
+            return Err(AppError::Forbidden(
+                "You do not have access to this inbox".to_string(),
+            ));
+        }
+    }
+    Ok(conv)
+}
+
 async fn get_conversation(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<ConversationView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
     let view = build_conversation_view(&state.db, conv, true).await?;
     Ok(Json(view))
 }
@@ -888,8 +944,10 @@ async fn update_conversation(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<UpdateConversationRequest>,
 ) -> AppResult<Json<ConversationView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let existing = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let existing =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let new_priority = match payload.priority.as_deref() {
         Some(p) => Some(
@@ -944,7 +1002,7 @@ async fn delete_conversation(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    ensure_account_admin(&state.db, auth.user.id, account_id).await?;
 
     let affected = sqlx::query(
         "DELETE FROM conversations WHERE account_id = $1 AND display_id = $2",
@@ -974,8 +1032,10 @@ async fn toggle_status(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<ToggleStatusRequest>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let status = ConversationStatus::from_str_opt(&payload.status).ok_or_else(|| {
         AppError::UnprocessableEntity(format!("Invalid status: {}", payload.status))
@@ -1035,8 +1095,10 @@ async fn toggle_priority(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<TogglePriorityRequest>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let priority_val = match payload.priority.as_deref() {
         Some(p) if !p.trim().is_empty() => Some(
@@ -1070,8 +1132,10 @@ async fn assign_conversation(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(body): Json<Value>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let mut new_assignee = conv.assignee_id;
     let mut new_team = conv.team_id;
@@ -1169,8 +1233,10 @@ async fn get_labels(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
     let labels = get_entity_labels(&state.db, "Conversation", conv.id as i64).await?;
     Ok(Json(json!({ "payload": labels })))
 }
@@ -1186,8 +1252,10 @@ async fn update_labels(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<LabelsRequest>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
     let labels =
         sync_entity_labels(&state.db, "Conversation", conv.id as i64, &payload.labels).await?;
 
@@ -1210,8 +1278,10 @@ async fn update_custom_attributes(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<CustomAttributesRequest>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let updated = sqlx::query_as::<_, Conversation>(
         "UPDATE conversations SET custom_attributes = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
@@ -1230,8 +1300,10 @@ async fn mute_conversation(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     sqlx::query("UPDATE conversations SET muted = TRUE, updated_at = NOW() WHERE id = $1")
         .bind(conv.id)
@@ -1246,8 +1318,10 @@ async fn unmute_conversation(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     sqlx::query("UPDATE conversations SET muted = FALSE, updated_at = NOW() WHERE id = $1")
         .bind(conv.id)
@@ -1262,8 +1336,10 @@ async fn unread_conversation(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     sqlx::query(
         "UPDATE conversations SET agent_last_seen_at = NULL, assignee_last_seen_at = NULL, updated_at = NOW() WHERE id = $1",
@@ -1280,8 +1356,10 @@ async fn update_last_seen(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     if conv.assignee_id == Some(auth.user.id) {
         sqlx::query(
@@ -1319,8 +1397,10 @@ async fn toggle_typing_status(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<ToggleTypingRequest>,
 ) -> AppResult<Json<Value>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
-    let conv = find_conv_by_display_id(&state.db, account_id, display_id).await?;
+    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let conv =
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+            .await?;
 
     let event_name = if payload.typing_status.trim().eq_ignore_ascii_case("on") {
         "conversation.typing_on"

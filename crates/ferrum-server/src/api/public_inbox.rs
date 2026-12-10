@@ -403,7 +403,17 @@ async fn update_contact(
     .bind(payload.custom_attributes)
     .bind(ci.contact_id)
     .fetch_one(&state.db)
-    .await?;
+    .await
+    .map_err(|err| {
+        if let sqlx::Error::Database(db_err) = &err {
+            if db_err.code().as_deref() == Some("23505") {
+                return AppError::UnprocessableEntity(
+                    "Email or identifier has already been taken".to_string(),
+                );
+            }
+        }
+        AppError::Database(err)
+    })?;
 
     Ok(Json(json!({
         "id": updated.id,

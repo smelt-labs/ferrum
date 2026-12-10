@@ -679,7 +679,17 @@ async fn set_user(
     .bind(payload.custom_attributes)
     .bind(final_contact_id)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        if let sqlx::Error::Database(db_err) = &err {
+            if db_err.code().as_deref() == Some("23505") {
+                return AppError::UnprocessableEntity(
+                    "Email or identifier has already been taken".to_string(),
+                );
+            }
+        }
+        AppError::Database(err)
+    })?;
 
     let ci = sqlx::query_as::<_, ContactInbox>("SELECT * FROM contact_inboxes WHERE id = $1")
         .bind(auth.contact_inbox_id)
