@@ -1,5 +1,6 @@
-use crate::api::auth::{ensure_account_member, AuthUser};
+use crate::api::auth::{ensure_account_access, ensure_account_member, AuthUser};
 use crate::api::conversations::ensure_conversation_access;
+use crate::services::{automation, webhooks};
 use crate::state::AppState;
 use axum::{
     extract::{FromRequest, Multipart, Path, Query, Request, State},
@@ -8,9 +9,11 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use chrono::Utc;
 use ferrum_core::{
     error::{AppError, AppResult},
     models::{
+        agent_bot::AgentBot,
         contact::Contact,
         conversation::{Conversation, ConversationStatus},
         message::{
@@ -109,6 +112,20 @@ pub async fn build_message_view(
                         "phone_number": c.phone_number,
                         "identifier": c.identifier,
                         "type": "contact",
+                        "thumbnail": ""
+                    })
+                })
+        }
+        (Some("AgentBot"), Some(bid)) => {
+            sqlx::query_as::<_, AgentBot>("SELECT * FROM agent_bots WHERE id = $1")
+                .bind(bid as i32)
+                .fetch_optional(db)
+                .await?
+                .map(|b| {
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "type": "agent_bot",
                         "thumbnail": ""
                     })
                 })
@@ -306,6 +323,54 @@ pub async fn create_message_internal(
             .bind(conv.id)
             .execute(&mut *tx)
             .await?;
+
+            let event_user_id = if params.sender_type.as_deref() == Some("User") {
+                params.sender_id.map(|id| id as i32)
+            } else {
+                None
+            };
+
+            if conv.first_reply_created_at.is_none() {
+                let frt = (Utc::now() - conv.created_at).num_seconds().max(0) as f64;
+                sqlx::query(
+                    r#"
+                    INSERT INTO reporting_events (
+                        name, value, value_in_business_hours, account_id, inbox_id,
+                        user_id, conversation_id, event_start_time, event_end_time
+                    )
+                    VALUES ('first_response', $1, $1, $2, $3, $4, $5, $6, NOW())
+                    "#,
+                )
+                .bind(frt)
+                .bind(params.account_id)
+                .bind(params.inbox_id)
+                .bind(event_user_id)
+                .bind(conv.id)
+                .bind(conv.created_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            if let Some(ws) = conv.waiting_since {
+                let rt = (Utc::now() - ws).num_seconds().max(0) as f64;
+                sqlx::query(
+                    r#"
+                    INSERT INTO reporting_events (
+                        name, value, value_in_business_hours, account_id, inbox_id,
+                        user_id, conversation_id, event_start_time, event_end_time
+                    )
+                    VALUES ('reply_time', $1, $1, $2, $3, $4, $5, $6, NOW())
+                    "#,
+                )
+                .bind(rt)
+                .bind(params.account_id)
+                .bind(params.inbox_id)
+                .bind(event_user_id)
+                .bind(conv.id)
+                .bind(ws)
+                .execute(&mut *tx)
+                .await?;
+            }
         } else if params.message_type == MessageType::Incoming {
             sqlx::query(
                 r#"
@@ -352,14 +417,16 @@ pub async fn create_message_internal(
         ));
     }
 
-    let _ = state.tx.send(WsEvent::new(
-        "message.created",
-        json!({
-            "account_id": params.account_id,
-            "conversation_id": conv.display_id,
-            "message": &view
-        }),
-    ));
+    let view_json = serde_json::to_value(&view).unwrap_or_default();
+    let _ = state.tx.send(WsEvent::new("message.created", view_json.clone()));
+
+    webhooks::dispatch_event(
+        state,
+        params.account_id,
+        Some(params.inbox_id),
+        "message_created",
+        view_json,
+    );
 
     Ok(view)
 }
@@ -528,10 +595,10 @@ async fn create_message(
     Path((account_id, display_id)): Path<(i32, i32)>,
     req: Request,
 ) -> AppResult<Json<MessageView>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
 
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let is_multipart = req
@@ -639,7 +706,13 @@ async fn create_message(
 
     let (sender_type, sender_id) = match message_type {
         MessageType::Incoming => (Some("Contact".to_string()), conv.contact_id.map(|id| id as i64)),
-        _ => (Some("User".to_string()), Some(auth.user.id as i64)),
+        _ => {
+            if let Some(ref bot) = auth.bot {
+                (Some("AgentBot".to_string()), Some(bot.id as i64))
+            } else {
+                (Some("User".to_string()), Some(auth.user.id as i64))
+            }
+        }
     };
 
     let view = create_message_internal(
@@ -662,6 +735,9 @@ async fn create_message(
         },
     )
     .await?;
+
+    automation::evaluate_and_run(&state, account_id, "message_created", conv.id, Some(view.id))
+        .await;
 
     Ok(Json(view))
 }
@@ -734,11 +810,7 @@ async fn update_message_status(
     let view = build_message_view(&state.db, updated, Some(conv.display_id)).await?;
     let _ = state.tx.send(WsEvent::new(
         "message.updated",
-        json!({
-            "account_id": account_id,
-            "conversation_id": conv.display_id,
-            "message": &view
-        }),
+        serde_json::to_value(&view).unwrap_or_default(),
     ));
 
     Ok(Json(view))
@@ -801,11 +873,7 @@ async fn delete_message(
     let view = build_message_view(&state.db, updated, Some(conv.display_id)).await?;
     let _ = state.tx.send(WsEvent::new(
         "message.updated",
-        json!({
-            "account_id": account_id,
-            "conversation_id": conv.display_id,
-            "message": &view
-        }),
+        serde_json::to_value(&view).unwrap_or_default(),
     ));
 
     Ok(Json(view))

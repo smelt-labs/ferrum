@@ -1,6 +1,7 @@
-use crate::api::auth::{ensure_account_admin, ensure_account_member, AuthUser};
+use crate::api::auth::{ensure_account_access, ensure_account_admin, ensure_account_member, AuthUser};
 use crate::api::labels::{get_entity_labels, sync_entity_labels};
 use crate::api::messages::{build_message_view, create_message_internal, CreateMessageParams};
+use crate::services::{automation, webhooks};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -496,7 +497,7 @@ async fn create_conversation(
     Path(account_id): Path<i32>,
     Json(payload): Json<CreateConversationRequest>,
 ) -> AppResult<Json<ConversationView>> {
-    ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    ensure_account_access(&state.db, &auth, account_id).await?;
 
     let inbox_exists: Option<i32> =
         sqlx::query_scalar("SELECT id FROM inboxes WHERE id = $1 AND account_id = $2")
@@ -659,6 +660,8 @@ async fn create_conversation(
         }
     }
 
+    automation::evaluate_and_run(&state, account_id, "conversation_created", conv.id, None).await;
+
     let fresh = sqlx::query_as::<_, Conversation>("SELECT * FROM conversations WHERE id = $1")
         .bind(conv.id)
         .fetch_one(&state.db)
@@ -669,6 +672,14 @@ async fn create_conversation(
         "conversation.created",
         json!({ "account_id": account_id, "conversation": &view }),
     ));
+
+    webhooks::dispatch_event(
+        &state,
+        account_id,
+        Some(conv.inbox_id),
+        "conversation_created",
+        serde_json::to_value(&view).unwrap_or_default(),
+    );
 
     Ok(Json(view))
 }
@@ -907,9 +918,9 @@ async fn get_conversation(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<ConversationView>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
     let view = build_conversation_view(&state.db, conv, true).await?;
     Ok(Json(view))
@@ -944,9 +955,9 @@ async fn update_conversation(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<UpdateConversationRequest>,
 ) -> AppResult<Json<ConversationView>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let existing =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let new_priority = match payload.priority.as_deref() {
@@ -988,11 +999,25 @@ async fn update_conversation(
     .fetch_one(&state.db)
     .await?;
 
-    let view = build_conversation_view(&state.db, updated, true).await?;
+    automation::evaluate_and_run(&state, account_id, "conversation_updated", updated.id, None)
+        .await;
+
+    let fresh = sqlx::query_as::<_, Conversation>("SELECT * FROM conversations WHERE id = $1")
+        .bind(updated.id)
+        .fetch_one(&state.db)
+        .await?;
+    let view = build_conversation_view(&state.db, fresh, true).await?;
     let _ = state.tx.send(WsEvent::new(
         "conversation.updated",
         json!({ "account_id": account_id, "conversation": &view }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        account_id,
+        Some(existing.inbox_id),
+        "conversation_updated",
+        serde_json::to_value(&view).unwrap_or_default(),
+    );
 
     Ok(Json(view))
 }
@@ -1032,9 +1057,9 @@ async fn toggle_status(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<ToggleStatusRequest>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let status = ConversationStatus::from_str_opt(&payload.status).ok_or_else(|| {
@@ -1047,7 +1072,7 @@ async fn toggle_status(
         None
     };
 
-    sqlx::query(
+    let updated = sqlx::query_as::<_, Conversation>(
         r#"
         UPDATE conversations
         SET status = $1,
@@ -1055,13 +1080,45 @@ async fn toggle_status(
             status_changed_at = NOW(),
             updated_at = NOW()
         WHERE id = $3
+        RETURNING *
         "#,
     )
     .bind(status as i32)
     .bind(snoozed_until)
     .bind(conv.id)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await?;
+
+    if status == ConversationStatus::Resolved
+        && conv.status != ConversationStatus::Resolved as i32
+    {
+        let res_secs = (Utc::now() - conv.created_at).num_seconds().max(0) as f64;
+        sqlx::query(
+            r#"
+            INSERT INTO reporting_events (
+                name, value, value_in_business_hours, account_id, inbox_id,
+                user_id, conversation_id, event_start_time, event_end_time
+            )
+            VALUES ('conversation_resolved', $1, $1, $2, $3, $4, $5, $6, NOW())
+            "#,
+        )
+        .bind(res_secs)
+        .bind(account_id)
+        .bind(conv.inbox_id)
+        .bind(conv.assignee_id)
+        .bind(conv.id)
+        .bind(conv.created_at)
+        .execute(&state.db)
+        .await?;
+
+        automation::evaluate_and_run(&state, account_id, "conversation_resolved", conv.id, None)
+            .await;
+    } else if status == ConversationStatus::Open
+        && conv.status != ConversationStatus::Open as i32
+    {
+        automation::evaluate_and_run(&state, account_id, "conversation_opened", conv.id, None)
+            .await;
+    }
 
     let status_str = status.as_str();
     let _ = state.tx.send(WsEvent::new(
@@ -1073,6 +1130,26 @@ async fn toggle_status(
             "status": status_str
         }),
     ));
+
+    if let Ok(view) = build_conversation_view(&state.db, updated, false).await {
+        let v_json = serde_json::to_value(&view).unwrap_or_default();
+        webhooks::dispatch_event(
+            &state,
+            account_id,
+            Some(conv.inbox_id),
+            "conversation_status_changed",
+            v_json.clone(),
+        );
+        if status == ConversationStatus::Resolved {
+            webhooks::dispatch_event(
+                &state,
+                account_id,
+                Some(conv.inbox_id),
+                "conversation_resolved",
+                v_json,
+            );
+        }
+    }
 
     Ok(Json(json!({
         "meta": {},
@@ -1095,9 +1172,9 @@ async fn toggle_priority(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<TogglePriorityRequest>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let priority_val = match payload.priority.as_deref() {
@@ -1122,6 +1199,13 @@ async fn toggle_priority(
         "conversation.updated",
         json!({ "account_id": account_id, "conversation": &view }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        account_id,
+        Some(conv.inbox_id),
+        "conversation_updated",
+        serde_json::to_value(&view).unwrap_or_default(),
+    );
 
     Ok(Json(json!({ "payload": view })))
 }
@@ -1132,9 +1216,9 @@ async fn assign_conversation(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(body): Json<Value>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let mut new_assignee = conv.assignee_id;
@@ -1210,7 +1294,14 @@ async fn assign_conversation(
     .fetch_one(&state.db)
     .await?;
 
-    let view = build_conversation_view(&state.db, updated, false).await?;
+    automation::evaluate_and_run(&state, account_id, "conversation_updated", conv.id, None)
+        .await;
+
+    let fresh = sqlx::query_as::<_, Conversation>("SELECT * FROM conversations WHERE id = $1")
+        .bind(updated.id)
+        .fetch_one(&state.db)
+        .await?;
+    let view = build_conversation_view(&state.db, fresh, false).await?;
 
     if assignee_changed {
         let _ = state.tx.send(WsEvent::new(
@@ -1224,6 +1315,15 @@ async fn assign_conversation(
             json!({ "account_id": account_id, "conversation": &view }),
         ));
     }
+    if assignee_changed || team_changed {
+        webhooks::dispatch_event(
+            &state,
+            account_id,
+            Some(conv.inbox_id),
+            "conversation_updated",
+            serde_json::to_value(&view).unwrap_or_default(),
+        );
+    }
 
     Ok(Json(json!(view)))
 }
@@ -1233,9 +1333,9 @@ async fn get_labels(
     auth: AuthUser,
     Path((account_id, display_id)): Path<(i32, i32)>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
     let labels = get_entity_labels(&state.db, "Conversation", conv.id as i64).await?;
     Ok(Json(json!({ "payload": labels })))
@@ -1252,9 +1352,9 @@ async fn update_labels(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<LabelsRequest>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
     let labels =
         sync_entity_labels(&state.db, "Conversation", conv.id as i64, &payload.labels).await?;
@@ -1263,6 +1363,9 @@ async fn update_labels(
         "conversation.updated",
         json!({ "account_id": account_id, "display_id": conv.display_id, "labels": &labels }),
     ));
+
+    automation::evaluate_and_run(&state, account_id, "conversation_updated", conv.id, None)
+        .await;
 
     Ok(Json(json!({ "payload": labels })))
 }
@@ -1278,9 +1381,9 @@ async fn update_custom_attributes(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<CustomAttributesRequest>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let updated = sqlx::query_as::<_, Conversation>(
@@ -1397,9 +1500,9 @@ async fn toggle_typing_status(
     Path((account_id, display_id)): Path<(i32, i32)>,
     Json(payload): Json<ToggleTypingRequest>,
 ) -> AppResult<Json<Value>> {
-    let au = ensure_account_member(&state.db, auth.user.id, account_id).await?;
+    let role = ensure_account_access(&state.db, &auth, account_id).await?;
     let conv =
-        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, au.role)
+        ensure_conversation_access(&state.db, account_id, display_id, auth.user.id, role)
             .await?;
 
     let event_name = if payload.typing_status.trim().eq_ignore_ascii_case("on") {

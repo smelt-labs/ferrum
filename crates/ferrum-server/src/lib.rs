@@ -1,6 +1,8 @@
 pub mod api;
 pub mod frontend;
+pub mod services;
 pub mod state;
+pub mod ws;
 
 use crate::state::AppState;
 use axum::{routing::any, Router};
@@ -20,6 +22,7 @@ pub fn build_router(state: AppState) -> Router {
         .expose_headers(Any);
 
     Router::new()
+        .merge(ws::router())
         .merge(api::router())
         .route("/api", any(api_not_found))
         .route("/api/{*path}", any(api_not_found))

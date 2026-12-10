@@ -1,5 +1,6 @@
 use crate::api::messages::{build_message_view, create_message_internal, CreateMessageParams};
 use crate::api::public_inbox::verify_hmac_sha256;
+use crate::services::{automation, webhooks};
 use crate::state::AppState;
 use axum::{
     extract::{FromRequestParts, State},
@@ -369,10 +370,20 @@ async fn create_conversation(
         "created_at": conv.created_at.timestamp()
     });
 
+    automation::evaluate_and_run(&state, auth.account_id, "conversation_created", conv.id, None)
+        .await;
+
     let _ = state.tx.send(WsEvent::new(
         "conversation.created",
         json!({ "account_id": auth.account_id, "conversation": &resp }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        auth.account_id,
+        Some(auth.inbox_id),
+        "conversation_created",
+        resp.clone(),
+    );
 
     Ok(Json(resp))
 }
@@ -426,9 +437,11 @@ async fn create_message(
         (payload.content, payload.echo_id)
     };
 
+    let mut created_conv = false;
     let conv = if let Some(c) = find_latest_widget_conversation(&state.db, &auth).await? {
         c
     } else {
+        created_conv = true;
         sqlx::query_as::<_, Conversation>(
             r#"
             INSERT INTO conversations (account_id, inbox_id, contact_id, contact_inbox_id, status, display_id)
@@ -464,6 +477,19 @@ async fn create_message(
         },
     )
     .await?;
+
+    if created_conv {
+        automation::evaluate_and_run(&state, auth.account_id, "conversation_created", conv.id, None)
+            .await;
+    }
+    automation::evaluate_and_run(
+        &state,
+        auth.account_id,
+        "message_created",
+        conv.id,
+        Some(view.id),
+    )
+    .await;
 
     Ok(Json(view))
 }

@@ -1,10 +1,17 @@
 pub mod access_token;
 pub mod account;
+pub mod agent_bot;
+pub mod automation_rule;
 pub mod canned_response;
 pub mod contact;
 pub mod conversation;
+pub mod custom_attribute_definition;
+pub mod help_center;
 pub mod inbox;
 pub mod label;
+pub mod macro_rule;
 pub mod message;
+pub mod report;
 pub mod team;
 pub mod user;
+pub mod webhook;

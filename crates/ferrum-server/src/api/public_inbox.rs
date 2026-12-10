@@ -1,10 +1,12 @@
 use crate::api::messages::{build_message_view, create_message_internal, CreateMessageParams};
+use crate::services::{automation, webhooks};
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
     routing::{get, patch, post},
     Json, Router,
 };
+use chrono::Utc;
 use ferrum_core::{
     error::{AppError, AppResult},
     models::{
@@ -519,11 +521,21 @@ async fn create_conversation(
     .fetch_one(&state.db)
     .await?;
 
+    automation::evaluate_and_run(&state, inbox.account_id, "conversation_created", conv.id, None)
+        .await;
+
     let view = build_public_conv_json(&state.db, &conv).await?;
     let _ = state.tx.send(WsEvent::new(
         "conversation.created",
         json!({ "account_id": inbox.account_id, "conversation": &view }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        inbox.account_id,
+        Some(inbox.inbox_id),
+        "conversation_created",
+        view.clone(),
+    );
 
     Ok(Json(view))
 }
@@ -566,6 +578,35 @@ async fn toggle_status(
     .execute(&state.db)
     .await?;
 
+    if new_status == ConversationStatus::Resolved
+        && conv.status != ConversationStatus::Resolved as i32
+    {
+        let res_secs = (Utc::now() - conv.created_at).num_seconds().max(0) as f64;
+        sqlx::query(
+            r#"
+            INSERT INTO reporting_events (
+                name, value, value_in_business_hours, account_id, inbox_id,
+                user_id, conversation_id, event_start_time, event_end_time
+            )
+            VALUES ('conversation_resolved', $1, $1, $2, $3, $4, $5, $6, NOW())
+            "#,
+        )
+        .bind(res_secs)
+        .bind(inbox.account_id)
+        .bind(inbox.inbox_id)
+        .bind(conv.assignee_id)
+        .bind(conv.id)
+        .bind(conv.created_at)
+        .execute(&state.db)
+        .await?;
+
+        automation::evaluate_and_run(&state, inbox.account_id, "conversation_resolved", conv.id, None)
+            .await;
+    } else if new_status == ConversationStatus::Open {
+        automation::evaluate_and_run(&state, inbox.account_id, "conversation_opened", conv.id, None)
+            .await;
+    }
+
     let status_str = new_status.as_str();
     let _ = state.tx.send(WsEvent::new(
         "conversation.status_changed",
@@ -576,6 +617,32 @@ async fn toggle_status(
             "status": status_str
         }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        inbox.account_id,
+        Some(inbox.inbox_id),
+        "conversation_status_changed",
+        json!({
+            "account_id": inbox.account_id,
+            "id": conv.id,
+            "display_id": conv.display_id,
+            "status": status_str
+        }),
+    );
+    if new_status == ConversationStatus::Resolved {
+        webhooks::dispatch_event(
+            &state,
+            inbox.account_id,
+            Some(inbox.inbox_id),
+            "conversation_resolved",
+            json!({
+                "account_id": inbox.account_id,
+                "id": conv.id,
+                "display_id": conv.display_id,
+                "status": status_str
+            }),
+        );
+    }
 
     Ok(Json(json!({
         "id": conv.display_id,
@@ -699,6 +766,15 @@ async fn create_message(
         },
     )
     .await?;
+
+    automation::evaluate_and_run(
+        &state,
+        inbox.account_id,
+        "message_created",
+        conv.id,
+        Some(view.id),
+    )
+    .await;
 
     Ok(Json(view))
 }

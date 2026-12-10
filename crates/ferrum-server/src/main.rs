@@ -2,7 +2,9 @@ use ferrum_core::config::Config;
 use ferrum_core::db;
 use ferrum_core::ws::WsEvent;
 use ferrum_server::build_router;
-use ferrum_server::state::AppState;
+use ferrum_server::state::{default_http_client, AppState};
+use ferrum_server::ws::WsHub;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -30,6 +32,8 @@ async fn main() -> anyhow::Result<()> {
         db,
         config: config.clone(),
         tx,
+        http_client: default_http_client(),
+        ws_hub: Arc::new(WsHub::new()),
     };
 
     let app = build_router(state);

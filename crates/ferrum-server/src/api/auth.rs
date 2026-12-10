@@ -5,7 +5,7 @@ use argon2::{
 };
 use axum::{
     extract::{FromRequestParts, State},
-    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
@@ -15,6 +15,7 @@ use ferrum_core::{
     error::{AppError, AppResult},
     models::{
         account::AccountMembership,
+        agent_bot::AgentBot,
         user::{AccountUser, Availability, User, UserProfile, UserRole},
     },
 };
@@ -49,6 +50,7 @@ pub struct Claims {
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub user: User,
+    pub bot: Option<AgentBot>,
 }
 
 fn token_hash_matches(tokens: &Value, client_id: &str, expected_hash: &str) -> bool {
@@ -57,6 +59,59 @@ fn token_hash_matches(tokens: &Value, client_id: &str, expected_hash: &str) -> b
         .and_then(|c| c.get("token_hash"))
         .and_then(|v| v.as_str())
         .is_some_and(|stored| stored == expected_hash)
+}
+
+fn synthetic_bot_user(bot: &AgentBot) -> User {
+    User {
+        id: 0,
+        provider: "agent_bot".to_string(),
+        uid: format!("bot:{}", bot.id),
+        encrypted_password: String::new(),
+        name: bot.name.clone(),
+        display_name: Some(bot.name.clone()),
+        email: format!("bot-{}@ferrum.local", bot.id),
+        tokens: json!({}),
+        pubsub_token: String::new(),
+        availability: 0,
+        ui_settings: json!({}),
+        custom_attributes: json!({}),
+        user_type: Some("AgentBot".to_string()),
+        message_signature: None,
+        confirmed_at: None,
+        created_at: bot.created_at,
+        updated_at: bot.updated_at,
+    }
+}
+
+fn is_bot_accessible_endpoint(method: &Method, path: &str, bot: &AgentBot) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/accounts/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let Ok(aid) = parts[0].parse::<i32>() else {
+        return false;
+    };
+    if let Some(bot_acct) = bot.account_id {
+        if bot_acct != aid {
+            return false;
+        }
+    }
+
+    match parts.as_slice() {
+        [_, "conversations"] => *method == Method::POST,
+        [_, "conversations", _did] => *method == Method::GET || *method == Method::PATCH,
+        [_, "conversations", _did, "messages"] => *method == Method::POST,
+        [_, "conversations", _did, "toggle_status"]
+        | [_, "conversations", _did, "toggle_typing_status"]
+        | [_, "conversations", _did, "toggle_priority"]
+        | [_, "conversations", _did, "custom_attributes"]
+        | [_, "conversations", _did, "assignments"] => *method == Method::POST,
+        [_, "conversations", _did, "labels"] => *method == Method::GET || *method == Method::POST,
+        _ => false,
+    }
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -85,7 +140,7 @@ impl FromRequestParts<AppState> for AuthUser {
                         if token_data.claims.jti.is_empty()
                             || token_hash_matches(&user.tokens, &token_data.claims.jti, &expected_hash)
                         {
-                            return Ok(AuthUser { user });
+                            return Ok(AuthUser { user, bot: None });
                         }
                     }
                     return Err(AppError::Unauthorized(
@@ -93,7 +148,19 @@ impl FromRequestParts<AppState> for AuthUser {
                     ));
                 }
                 if let Some(user) = find_user_by_access_token(&state.db, token).await? {
-                    return Ok(AuthUser { user });
+                    return Ok(AuthUser { user, bot: None });
+                }
+                if let Some(bot) = find_bot_by_access_token(&state.db, token).await? {
+                    if !is_bot_accessible_endpoint(&parts.method, parts.uri.path(), &bot) {
+                        return Err(AppError::Unauthorized(
+                            "Access to this endpoint is not authorized for bots".to_string(),
+                        ));
+                    }
+                    let user = synthetic_bot_user(&bot);
+                    return Ok(AuthUser {
+                        user,
+                        bot: Some(bot),
+                    });
                 }
             }
         }
@@ -103,8 +170,21 @@ impl FromRequestParts<AppState> for AuthUser {
             .get("api_access_token")
             .and_then(|v| v.to_str().ok())
         {
-            if let Some(user) = find_user_by_access_token(&state.db, api_token.trim()).await? {
-                return Ok(AuthUser { user });
+            let trimmed = api_token.trim();
+            if let Some(user) = find_user_by_access_token(&state.db, trimmed).await? {
+                return Ok(AuthUser { user, bot: None });
+            }
+            if let Some(bot) = find_bot_by_access_token(&state.db, trimmed).await? {
+                if !is_bot_accessible_endpoint(&parts.method, parts.uri.path(), &bot) {
+                    return Err(AppError::Unauthorized(
+                        "Access to this endpoint is not authorized for bots".to_string(),
+                    ));
+                }
+                let user = synthetic_bot_user(&bot);
+                return Ok(AuthUser {
+                    user,
+                    bot: Some(bot),
+                });
             }
         }
 
@@ -129,12 +209,12 @@ impl FromRequestParts<AppState> for AuthUser {
                         || user.email.eq_ignore_ascii_case(uid_val))
                         && token_hash_matches(&user.tokens, client_id, &expected_hash)
                     {
-                        return Ok(AuthUser { user });
+                        return Ok(AuthUser { user, bot: None });
                     }
                 }
             } else if let Some(user) = find_user_by_email_or_uid(&state.db, uid_val).await? {
                 if token_hash_matches(&user.tokens, client_id, &expected_hash) {
-                    return Ok(AuthUser { user });
+                    return Ok(AuthUser { user, bot: None });
                 }
             }
         }
@@ -222,6 +302,38 @@ async fn find_user_by_access_token(db: &PgPool, token: &str) -> AppResult<Option
     .fetch_optional(db)
     .await?;
     Ok(user)
+}
+
+async fn find_bot_by_access_token(db: &PgPool, token: &str) -> AppResult<Option<AgentBot>> {
+    let bot = sqlx::query_as::<_, AgentBot>(
+        r#"
+        SELECT ab.* FROM agent_bots ab
+        INNER JOIN access_tokens t ON t.owner_id = ab.id
+        WHERE t.owner_type = 'AgentBot' AND t.token = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(token)
+    .fetch_optional(db)
+    .await?;
+    Ok(bot)
+}
+
+pub async fn ensure_account_access(
+    db: &PgPool,
+    auth: &AuthUser,
+    account_id: i32,
+) -> AppResult<i32> {
+    if let Some(ref bot) = auth.bot {
+        if bot.account_id == Some(account_id) || bot.account_id.is_none() {
+            return Ok(UserRole::Administrator as i32);
+        }
+        return Err(AppError::Unauthorized(
+            "Bot is not authorized for this account".to_string(),
+        ));
+    }
+    let au = ensure_account_member(db, auth.user.id, account_id).await?;
+    Ok(au.role)
 }
 
 pub async fn ensure_account_member(

@@ -1,5 +1,6 @@
 use crate::api::auth::{ensure_account_member, AuthUser};
 use crate::api::labels::{get_entity_labels, sync_entity_labels};
+use crate::services::webhooks;
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -268,6 +269,13 @@ async fn create_contact(
         "contact.created",
         json!({ "account_id": account_id, "contact": &view }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        account_id,
+        None,
+        "contact_created",
+        serde_json::to_value(&view).unwrap_or_default(),
+    );
 
     Ok(Json(view))
 }
@@ -663,6 +671,13 @@ async fn update_contact(
         "contact.updated",
         json!({ "account_id": account_id, "contact": &view }),
     ));
+    webhooks::dispatch_event(
+        &state,
+        account_id,
+        None,
+        "contact_updated",
+        serde_json::to_value(&view).unwrap_or_default(),
+    );
 
     Ok(Json(view))
 }
