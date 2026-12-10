@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferrum-core = { path = "../ferrum-core" }
-axum = { version = "0.8", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
@@ -24,6 +24,8 @@ argon2 = "0.5"
 jsonwebtoken = "9"
 rand = "0.8"
 sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

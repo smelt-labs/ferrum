@@ -6,38 +6,45 @@ use ferrum_core::{config::Config, db, ws::WsEvent};
 use ferrum_server::{build_router, state::AppState};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const TEST_DB_ADVISORY_LOCK_ID: i64 = 0x4645_5252_554D_5445;
 
-async fn setup_test_db() -> (PgPool, tokio::sync::MutexGuard<'static, ()>) {
-    let guard = TEST_DB_LOCK.lock().await;
+pub struct TestDbGuard {
+    _in_process: tokio::sync::MutexGuard<'static, ()>,
+    _advisory_conn: PgConnection,
+}
+
+async fn setup_test_db() -> (PgPool, TestDbGuard) {
+    let in_process = TEST_DB_LOCK.lock().await;
     let base_url = std::env::var("TEST_ADMIN_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/postgres".to_string());
     let test_db_url = std::env::var("TEST_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/ferrum_test".to_string());
 
-    let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&base_url)
+    let mut advisory_conn = PgConnection::connect(&base_url)
         .await
-        .expect("Failed to connect to Postgres admin DB");
+        .expect("Failed to connect to Postgres admin DB for advisory lock");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(TEST_DB_ADVISORY_LOCK_ID)
+        .execute(&mut advisory_conn)
+        .await
+        .expect("Failed to acquire PostgreSQL advisory lock");
 
     let exists: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM pg_database WHERE datname = 'ferrum_test'")
-            .fetch_optional(&admin_pool)
+            .fetch_optional(&mut advisory_conn)
             .await
             .unwrap();
     if exists.is_none() {
         sqlx::query("CREATE DATABASE ferrum_test")
-            .execute(&admin_pool)
+            .execute(&mut advisory_conn)
             .await
             .expect("Failed to create ferrum_test database");
     }
-    admin_pool.close().await;
 
     let pool = db::init_pool(&test_db_url)
         .await
@@ -47,12 +54,27 @@ async fn setup_test_db() -> (PgPool, tokio::sync::MutexGuard<'static, ()>) {
         .execute(&pool)
         .await
         .expect("Failed to truncate test tables");
-    sqlx::query("DROP SEQUENCE IF EXISTS conv_dpid_seq_1, camp_dpid_seq_1")
-        .execute(&pool)
-        .await
-        .expect("Failed to drop test sequences");
 
-    (pool, guard)
+    let seqs: Vec<String> = sqlx::query_scalar(
+        "SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' AND (sequencename LIKE 'conv_dpid_seq_%' OR sequencename LIKE 'camp_dpid_seq_%')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for seq in seqs {
+        sqlx::query(&format!("DROP SEQUENCE IF EXISTS {}", seq))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    (
+        pool,
+        TestDbGuard {
+            _in_process: in_process,
+            _advisory_conn: advisory_conn,
+        },
+    )
 }
 
 fn test_state(pool: PgPool) -> AppState {
@@ -703,4 +725,847 @@ async fn test_m1_gate1_security_and_validation_fixes() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+async fn setup_admin_and_account(app: &axum::Router) -> (String, i32, i32) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "accountName": "M2 Test Corp",
+                        "name": "M2 Admin",
+                        "email": "m2admin@ferrum.local",
+                        "password": "password123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = read_json(res).await;
+    let token = body["token"].as_str().unwrap().to_string();
+    let account_id = body["user"]["account_id"].as_i64().unwrap() as i32;
+    let user_id = body["user"]["id"].as_i64().unwrap() as i32;
+    (token, account_id, user_id)
+}
+
+#[tokio::test]
+async fn test_m2_inboxes_teams_labels_canned() {
+    let (pool, _guard) = setup_test_db().await;
+    let app = build_router(test_state(pool));
+    let (token, account_id, admin_id) = setup_admin_and_account(&app).await;
+
+    // Invalid timezone -> 422
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/inboxes", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Bad TZ Inbox",
+                        "timezone": "Mars/Olympus_Mons",
+                        "channel": { "type": "web_widget" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Create WebWidget inbox
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/inboxes", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Support Widget",
+                        "timezone": "America/New_York",
+                        "channel": {
+                            "type": "web_widget",
+                            "website_url": "https://example.com",
+                            "widget_color": "#ff0000",
+                            "welcome_title": "Hi!"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let inbox = read_json(res).await;
+    let inbox_id = inbox["id"].as_i64().unwrap() as i32;
+    assert_eq!(inbox["channel_type"], "Channel::WebWidget");
+    assert!(inbox["website_token"].as_str().is_some());
+    assert!(inbox["hmac_token"].as_str().is_some());
+    assert_eq!(inbox["working_hours"].as_array().unwrap().len(), 7);
+
+    // Add & get inbox members
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/inbox_members", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "inbox_id": inbox_id, "user_ids": [admin_id] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/accounts/{}/inbox_members/{}",
+                    account_id, inbox_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let members = read_json(res).await;
+    assert_eq!(members["payload"].as_array().unwrap().len(), 1);
+    assert_eq!(members["payload"][0]["id"], admin_id);
+
+    // Teams + duplicate 422 + team_members
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/teams", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Support" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let team_id = read_json(res).await["id"].as_i64().unwrap() as i32;
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/teams", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Support" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/accounts/{}/teams/{}/team_members",
+                    account_id, team_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "user_ids": [admin_id] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await.as_array().unwrap().len(), 1);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/accounts/{}/teams/{}/team_members",
+                    account_id, team_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "user_ids": [admin_id] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Labels + duplicate 422
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/labels", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "vip" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/labels", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "VIP" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Canned responses + search
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/canned_responses", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "short_code": "greet", "content": "Hello there!" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/accounts/{}/canned_responses?search=greet",
+                    account_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_m2_contacts_conversations_messages() {
+    let (pool, _guard) = setup_test_db().await;
+    let app = build_router(test_state(pool));
+    let (token, account_id, admin_id) = setup_admin_and_account(&app).await;
+
+    // Create WebWidget inbox and API inbox
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/inboxes", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Widget", "channel": { "type": "web_widget" } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let widget_inbox_id = read_json(res).await["id"].as_i64().unwrap() as i32;
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/inboxes", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "API", "channel": { "type": "api" } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let api_inbox_id = read_json(res).await["id"].as_i64().unwrap() as i32;
+
+    // Create two contacts & test duplicate email 422
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/contacts", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Alice", "email": "alice@example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let c1_id = read_json(res).await["id"].as_i64().unwrap() as i32;
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/contacts", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Alice Dup", "email": "ALICE@example.com" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/contacts", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Bob", "phone_number": "+15551234" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let c2_id = read_json(res).await["id"].as_i64().unwrap() as i32;
+
+    // Create conversation on widget inbox
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/conversations", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "inbox_id": widget_inbox_id,
+                        "contact_id": c2_id,
+                        "message": { "content": "Hello from conv!" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let conv_json = read_json(res).await;
+    let display_id = conv_json["display_id"].as_i64().unwrap() as i32;
+    assert_eq!(display_id, 1);
+
+    // Merge c2 into c1
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/accounts/{}/actions/contact_merge",
+                    account_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "base_contact_id": c1_id, "mergee_contact_id": c2_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["phone_number"], "+15551234");
+
+    // Create message with echo_id + check message_type int, content_type & status strings
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/messages",
+                    account_id, display_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "content": "Agent reply",
+                        "message_type": "outgoing",
+                        "echo_id": "echo-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let msg_json = read_json(res).await;
+    let msg_id = msg_json["id"].as_i64().unwrap() as i32;
+    assert_eq!(msg_json["message_type"], 1);
+    assert_eq!(msg_json["content_type"], "text");
+    assert_eq!(msg_json["status"], "sent");
+    assert_eq!(msg_json["echo_id"], "echo-123");
+
+    // Status update on WebWidget inbox -> 403 Forbidden
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/messages/{}",
+                    account_id, display_id, msg_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status": "delivered" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Multipart attachment upload + unauthenticated download + soft-delete
+    let boundary = "----FerrumTestBoundary";
+    let multipart_body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"content\"\r\n\r\nSee file\r\n--{b}\r\nContent-Disposition: form-data; name=\"attachments[]\"; filename=\"hello.txt\"\r\nContent-Type: text/plain\r\n\r\nhello attachment\r\n--{b}--\r\n",
+        b = boundary
+    );
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/messages",
+                    account_id, display_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(Body::from(multipart_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let att_msg = read_json(res).await;
+    let att_msg_id = att_msg["id"].as_i64().unwrap() as i32;
+    let data_url = att_msg["attachments"][0]["data_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dl_res = app
+        .clone()
+        .oneshot(Request::builder().uri(&data_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dl_res.status(), StatusCode::OK);
+    let dl_bytes = dl_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&dl_bytes[..], b"hello attachment");
+
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/messages/{}",
+                    account_id, display_id, att_msg_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(del_res).await["content"],
+        "This message was deleted"
+    );
+
+    // API inbox status update -> 200 OK
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/conversations", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "inbox_id": api_inbox_id,
+                        "contact_id": c1_id,
+                        "assignee_id": admin_id,
+                        "message": { "content": "API msg" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let api_conv = read_json(res).await;
+    let api_disp_id = api_conv["display_id"].as_i64().unwrap() as i32;
+    let api_msg_id = api_conv["messages"][0]["id"].as_i64().unwrap() as i32;
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/messages/{}",
+                    account_id, api_disp_id, api_msg_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status": "read" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["status"], "read");
+}
+
+#[tokio::test]
+async fn test_m2_public_inbox_and_widget_apis() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let (pool, _guard) = setup_test_db().await;
+    let app = build_router(test_state(pool));
+    let (token, account_id, _) = setup_admin_and_account(&app).await;
+
+    // Create WebWidget inbox with hmac_mandatory = true
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/inboxes", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "HMAC Widget",
+                        "channel": {
+                            "type": "web_widget",
+                            "hmac_mandatory": true,
+                            "welcome_title": "Welcome!"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let inbox = read_json(res).await;
+    let website_token = inbox["website_token"].as_str().unwrap().to_string();
+    let hmac_token = inbox["hmac_token"].as_str().unwrap().to_string();
+
+    // Missing/invalid HMAC -> 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/public/api/v1/inboxes/{}/contacts", website_token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "identifier": "user-42",
+                        "identifier_hash": "badhash",
+                        "name": "Customer"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid HMAC -> 200
+    let mut mac = Hmac::<Sha256>::new_from_slice(hmac_token.as_bytes()).unwrap();
+    mac.update(b"user-42");
+    let valid_hash = hex::encode(mac.finalize().into_bytes());
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/public/api/v1/inboxes/{}/contacts", website_token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "identifier": "user-42",
+                        "identifier_hash": valid_hash,
+                        "name": "Customer"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let pub_contact = read_json(res).await;
+    assert_eq!(pub_contact["hmac_verified"], true);
+    let source_id = pub_contact["source_id"].as_str().unwrap().to_string();
+
+    // Create public conversation, resolve it, then send incoming public message -> auto-reopen
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/public/api/v1/inboxes/{}/contacts/{}/conversations",
+                    website_token, source_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let display_id = read_json(res).await["display_id"].as_i64().unwrap() as i32;
+
+    // Agent resolves conversation and adds a private note
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/toggle_status",
+                    account_id, display_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "status": "resolved" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}/messages",
+                    account_id, display_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "content": "Internal secret note", "private": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Public incoming message reopens conversation
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/public/api/v1/inboxes/{}/contacts/{}/conversations/{}/messages",
+                    website_token, source_id, display_id
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "content": "I am back!" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/accounts/{}/conversations/{}",
+                    account_id, display_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(res).await["status"], "open");
+
+    // Public list messages never includes private notes
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/public/api/v1/inboxes/{}/contacts/{}/conversations/{}/messages",
+                    website_token, source_id, display_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pub_msgs = read_json(res).await;
+    let arr = pub_msgs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["content"], "I am back!");
+
+    // Widget config + conversation + messages + set_user
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/widget/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "website_token": website_token }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let cfg = read_json(res).await;
+    let auth_token = cfg["auth_token"].as_str().unwrap().to_string();
+
+    // Missing X-Auth-Token -> 401
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/widget/conversations")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/widget/conversations")
+                .header("X-Auth-Token", &auth_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "message": { "content": "Widget hello" } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let wconv = read_json(res).await;
+    assert_eq!(wconv["messages"][0]["content"], "Widget hello");
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/v1/widget/contact/set_user")
+                .header("X-Auth-Token", &auth_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "identifier": "user-42",
+                        "identifier_hash": valid_hash,
+                        "name": "Verified User"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["hmac_verified"], true);
 }

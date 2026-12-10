@@ -1,3 +1,10 @@
 pub mod access_token;
 pub mod account;
+pub mod canned_response;
+pub mod contact;
+pub mod conversation;
+pub mod inbox;
+pub mod label;
+pub mod message;
+pub mod team;
 pub mod user;
