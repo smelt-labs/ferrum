@@ -249,6 +249,22 @@ async fn update_agent(
         None => existing.role,
     };
 
+    if existing.role == (UserRole::Administrator as i32)
+        && new_role != (UserRole::Administrator as i32)
+    {
+        let admin_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM account_users WHERE account_id = $1 AND role = 1",
+        )
+        .bind(account_id)
+        .fetch_one(&state.db)
+        .await?;
+        if admin_count <= 1 {
+            return Err(AppError::UnprocessableEntity(
+                "Cannot demote the last administrator from the account".to_string(),
+            ));
+        }
+    }
+
     let new_availability = match payload.availability.as_deref() {
         Some(a) => Availability::from_str_opt(a)
             .ok_or_else(|| AppError::UnprocessableEntity(format!("Invalid availability: {}", a)))?

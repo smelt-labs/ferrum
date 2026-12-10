@@ -3,9 +3,14 @@ pub mod frontend;
 pub mod state;
 
 use crate::state::AppState;
-use axum::Router;
+use axum::{routing::any, Router};
+use ferrum_core::error::AppError;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
+
+async fn api_not_found() -> AppError {
+    AppError::NotFound("Not found".to_string())
+}
 
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
@@ -16,6 +21,10 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .merge(api::router())
+        .route("/api", any(api_not_found))
+        .route("/api/{*path}", any(api_not_found))
+        .route("/public/api", any(api_not_found))
+        .route("/public/api/{*path}", any(api_not_found))
         .fallback(frontend::static_handler)
         .layer(cors)
         .layer(TraceLayer::new_for_http())

@@ -42,11 +42,21 @@ pub struct Claims {
     pub sub: i32,
     pub email: String,
     pub exp: usize,
+    #[serde(default)]
+    pub jti: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub user: User,
+}
+
+fn token_hash_matches(tokens: &Value, client_id: &str, expected_hash: &str) -> bool {
+    tokens
+        .get(client_id)
+        .and_then(|c| c.get("token_hash"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|stored| stored == expected_hash)
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -71,8 +81,16 @@ impl FromRequestParts<AppState> for AuthUser {
                     &Validation::default(),
                 ) {
                     if let Some(user) = find_user_by_id(&state.db, token_data.claims.sub).await? {
-                        return Ok(AuthUser { user });
+                        let expected_hash = sha256_hex(token);
+                        if token_data.claims.jti.is_empty()
+                            || token_hash_matches(&user.tokens, &token_data.claims.jti, &expected_hash)
+                        {
+                            return Ok(AuthUser { user });
+                        }
                     }
+                    return Err(AppError::Unauthorized(
+                        "Invalid or revoked authentication token".to_string(),
+                    ));
                 }
                 if let Some(user) = find_user_by_access_token(&state.db, token).await? {
                     return Ok(AuthUser { user });
@@ -95,34 +113,28 @@ impl FromRequestParts<AppState> for AuthUser {
         let client = headers.get("client").and_then(|v| v.to_str().ok());
         let uid = headers.get("uid").and_then(|v| v.to_str().ok());
 
-        if let (Some(token), Some(uid_val)) = (access_token, uid) {
+        if let (Some(token), Some(client_id), Some(uid_val)) = (access_token, client, uid) {
+            let token = token.trim();
+            let client_id = client_id.trim();
+            let uid_val = uid_val.trim();
+            let expected_hash = sha256_hex(token);
+
             if let Ok(token_data) = decode::<Claims>(
-                token.trim(),
+                token,
                 &DecodingKey::from_secret(state.config.jwt_secret.as_bytes()),
                 &Validation::default(),
             ) {
                 if let Some(user) = find_user_by_id(&state.db, token_data.claims.sub).await? {
-                    if user.uid.eq_ignore_ascii_case(uid_val.trim())
-                        || user.email.eq_ignore_ascii_case(uid_val.trim())
+                    if (user.uid.eq_ignore_ascii_case(uid_val)
+                        || user.email.eq_ignore_ascii_case(uid_val))
+                        && token_hash_matches(&user.tokens, client_id, &expected_hash)
                     {
                         return Ok(AuthUser { user });
                     }
                 }
-            }
-
-            if let Some(client_id) = client {
-                if let Some(user) = find_user_by_email_or_uid(&state.db, uid_val.trim()).await? {
-                    let expected_hash = sha256_hex(token.trim());
-                    if let Some(stored) = user
-                        .tokens
-                        .get(client_id.trim())
-                        .and_then(|c| c.get("token_hash"))
-                        .and_then(|v| v.as_str())
-                    {
-                        if stored == expected_hash {
-                            return Ok(AuthUser { user });
-                        }
-                    }
+            } else if let Some(user) = find_user_by_email_or_uid(&state.db, uid_val).await? {
+                if token_hash_matches(&user.tokens, client_id, &expected_hash) {
+                    return Ok(AuthUser { user });
                 }
             }
         }
@@ -162,12 +174,13 @@ fn sha256_hex(input: &str) -> String {
     result.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn issue_jwt(user: &User, secret: &str) -> AppResult<(String, usize)> {
+fn issue_jwt(user: &User, secret: &str, client_id: &str) -> AppResult<(String, usize)> {
     let exp = (Utc::now() + Duration::days(30)).timestamp() as usize;
     let claims = Claims {
         sub: user.id,
         email: user.email.clone(),
         exp,
+        jti: client_id.to_string(),
     };
     let token = encode(
         &Header::default(),
@@ -386,13 +399,6 @@ async fn auth_setup(
         ));
     }
 
-    let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&state.db)
-        .await?;
-    if existing_count > 0 {
-        return Err(AppError::Conflict("Initial setup already completed".to_string()));
-    }
-
     let password_hash = hash_password(&payload.password)?;
     let account_name = payload
         .account_name
@@ -403,6 +409,17 @@ async fn auth_setup(
         .to_string();
 
     let mut tx = state.db.begin().await?;
+
+    sqlx::query("LOCK TABLE users IN EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+
+    let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&mut *tx)
+        .await?;
+    if existing_count > 0 {
+        return Err(AppError::Conflict("Initial setup already completed".to_string()));
+    }
 
     let account_id: i32 = sqlx::query_scalar(
         "INSERT INTO accounts (name, support_email) VALUES ($1, $2) RETURNING id",
@@ -426,6 +443,20 @@ async fn auth_setup(
     .fetch_one(&mut *tx)
     .await?;
 
+    let (jwt, exp) = issue_jwt(&user, &state.config.jwt_secret, &client_id)?;
+    let token_hash = sha256_hex(&jwt);
+    let tokens_val = json!({
+        client_id.clone(): {
+            "token_hash": token_hash,
+            "expiry": exp
+        }
+    });
+    sqlx::query("UPDATE users SET tokens = $1, updated_at = NOW() WHERE id = $2")
+        .bind(tokens_val)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query(
         "INSERT INTO account_users (account_id, user_id, role, active_at) VALUES ($1, $2, 1, NOW())",
     )
@@ -441,7 +472,6 @@ async fn auth_setup(
 
     tx.commit().await?;
 
-    let (jwt, exp) = issue_jwt(&user, &state.config.jwt_secret)?;
     let profile = build_user_profile(&state.db, &user).await?;
 
     let mut headers = HeaderMap::new();
@@ -480,8 +510,8 @@ async fn sign_in(
         ));
     }
 
-    let (jwt, exp) = issue_jwt(&user, &state.config.jwt_secret)?;
     let client_id = generate_random_hex(12);
+    let (jwt, exp) = issue_jwt(&user, &state.config.jwt_secret, &client_id)?;
     let token_hash = sha256_hex(&jwt);
 
     let mut tokens_obj = user.tokens.as_object().cloned().unwrap_or_default();
@@ -520,9 +550,36 @@ async fn sign_out(
     auth: AuthUser,
     headers: HeaderMap,
 ) -> AppResult<Json<Value>> {
-    if let Some(client_id) = headers.get("client").and_then(|v| v.to_str().ok()) {
+    let mut client_id = headers
+        .get("client")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if client_id.is_none() {
+        let bearer_or_access = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .or_else(|| headers.get("access-token").and_then(|v| v.to_str().ok()))
+            .map(str::trim);
+
+        if let Some(token) = bearer_or_access {
+            if let Ok(token_data) = decode::<Claims>(
+                token,
+                &DecodingKey::from_secret(state.config.jwt_secret.as_bytes()),
+                &Validation::default(),
+            ) {
+                if !token_data.claims.jti.is_empty() {
+                    client_id = Some(token_data.claims.jti);
+                }
+            }
+        }
+    }
+
+    if let Some(cid) = client_id {
         let mut tokens_obj = auth.user.tokens.as_object().cloned().unwrap_or_default();
-        tokens_obj.remove(client_id.trim());
+        tokens_obj.remove(&cid);
         sqlx::query("UPDATE users SET tokens = $1, updated_at = NOW() WHERE id = $2")
             .bind(Value::Object(tokens_obj))
             .bind(auth.user.id)
@@ -582,6 +639,25 @@ async fn update_profile(
         .or(payload.email)
         .map(|e| e.trim().to_lowercase())
         .unwrap_or_else(|| auth.user.email.clone());
+    if email.is_empty() || !email.contains('@') {
+        return Err(AppError::UnprocessableEntity(
+            "Valid email is required".to_string(),
+        ));
+    }
+    if !email.eq_ignore_ascii_case(&auth.user.email) {
+        let email_taken: Option<i32> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE (LOWER(email) = LOWER($1) OR LOWER(uid) = LOWER($1)) AND id != $2 LIMIT 1",
+        )
+        .bind(&email)
+        .bind(auth.user.id)
+        .fetch_optional(&state.db)
+        .await?;
+        if email_taken.is_some() {
+            return Err(AppError::UnprocessableEntity(
+                "Email has already been taken".to_string(),
+            ));
+        }
+    }
     let message_signature = nested
         .and_then(|p| p.message_signature.clone())
         .or(payload.message_signature)
@@ -644,7 +720,17 @@ async fn update_profile(
     .bind(encrypted_password)
     .bind(auth.user.id)
     .fetch_one(&state.db)
-    .await?;
+    .await
+    .map_err(|e| {
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.code().as_deref() == Some("23505") {
+                return AppError::UnprocessableEntity(
+                    "Email has already been taken".to_string(),
+                );
+            }
+        }
+        AppError::Database(e)
+    })?;
 
     let profile = build_user_profile(&state.db, &updated).await?;
     Ok(Json(profile))

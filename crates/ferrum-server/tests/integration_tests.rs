@@ -11,7 +11,10 @@ use sqlx::PgPool;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
-async fn setup_test_db() -> PgPool {
+static TEST_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn setup_test_db() -> (PgPool, tokio::sync::MutexGuard<'static, ()>) {
+    let guard = TEST_DB_LOCK.lock().await;
     let base_url = std::env::var("TEST_ADMIN_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://ferrum:ferrum@localhost:5432/postgres".to_string());
     let test_db_url = std::env::var("TEST_DATABASE_URL")
@@ -49,7 +52,7 @@ async fn setup_test_db() -> PgPool {
         .await
         .expect("Failed to drop test sequences");
 
-    pool
+    (pool, guard)
 }
 
 fn test_state(pool: PgPool) -> AppState {
@@ -75,7 +78,7 @@ async fn read_json(resp: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn test_m1_end_to_end_flow() {
-    let pool = setup_test_db().await;
+    let (pool, _guard) = setup_test_db().await;
     let app = build_router(test_state(pool.clone()));
 
     // 1. GET /api/info
@@ -441,4 +444,263 @@ async fn test_m1_end_to_end_flow() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_m1_gate1_security_and_validation_fixes() {
+    let (pool, _guard) = setup_test_db().await;
+    let app = build_router(test_state(pool));
+
+    // Setup initial admin (Alice)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Alice Admin",
+                        "email": "alice@ferrum.local",
+                        "password": "password123",
+                        "account_name": "Acme Support"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let setup_body = read_json(res).await;
+    let admin_jwt = setup_body["token"].as_str().unwrap().to_string();
+    let admin_id = setup_body["user"]["id"].as_i64().unwrap();
+    let account_id = setup_body["user"]["account_id"].as_i64().unwrap();
+
+    // 1. Unknown /api/* and /public/api/* routes return 404 JSON (not SPA HTML)
+    for path in ["/api/v1/does_not_exist", "/public/api/v1/does_not_exist"] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "path: {}", path);
+        let body = read_json(res).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "Not found");
+    }
+
+    // 2. Last-administrator demotion is blocked with 422
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/accounts/{}/agents/{}", account_id, admin_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_jwt))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "role": "agent" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = read_json(res).await;
+    assert_eq!(body["ok"], false);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("Cannot demote the last administrator"));
+
+    // 3. Create Bob (agent) and test PATCH /api/v1/profile duplicate email returns 422
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/accounts/{}/agents", account_id))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_jwt))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Bob Agent",
+                        "email": "bob@ferrum.local",
+                        "role": "agent",
+                        "password": "bobpassword123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Sign in as Bob (session 1)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/sign_in")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "bob@ferrum.local",
+                        "password": "bobpassword123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bob_token_1 = res.headers().get("access-token").unwrap().to_str().unwrap().to_string();
+    let bob_client_1 = res.headers().get("client").unwrap().to_str().unwrap().to_string();
+    let bob_uid_1 = res.headers().get("uid").unwrap().to_str().unwrap().to_string();
+
+    // Bob tries to change profile email to Alice's email (case-insensitive) -> 422
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/v1/profile")
+                .header(header::AUTHORIZATION, format!("Bearer {}", bob_token_1))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "email": "ALICE@ferrum.local" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(read_json(res).await["ok"], false);
+
+    // 4a. Devise headers without `client` must be rejected
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/profile")
+                .header("access-token", &bob_token_1)
+                .header("uid", &bob_uid_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 4b. Sign out via Devise headers -> revokes BOTH Devise headers AND Bearer JWT
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/auth/sign_out")
+                .header("access-token", &bob_token_1)
+                .header("client", &bob_client_1)
+                .header("uid", &bob_uid_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/profile")
+                .header("access-token", &bob_token_1)
+                .header("client", &bob_client_1)
+                .header("uid", &bob_uid_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/profile")
+                .header(header::AUTHORIZATION, format!("Bearer {}", bob_token_1))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 4c. Sign in again (session 2), sign out via Bearer JWT -> revokes BOTH Bearer JWT and Devise headers
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/sign_in")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "bob@ferrum.local",
+                        "password": "bobpassword123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bob_token_2 = res.headers().get("access-token").unwrap().to_str().unwrap().to_string();
+    let bob_client_2 = res.headers().get("client").unwrap().to_str().unwrap().to_string();
+    let bob_uid_2 = res.headers().get("uid").unwrap().to_str().unwrap().to_string();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/auth/sign_out")
+                .header(header::AUTHORIZATION, format!("Bearer {}", bob_token_2))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/profile")
+                .header(header::AUTHORIZATION, format!("Bearer {}", bob_token_2))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/profile")
+                .header("access-token", &bob_token_2)
+                .header("client", &bob_client_2)
+                .header("uid", &bob_uid_2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
