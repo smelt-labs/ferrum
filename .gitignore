@@ -1,0 +1,11 @@
+/target
+Cargo.lock
+node_modules/
+/apps/web/dist
+/apps/web/.vite
+/uploads
+.env
+.env.local
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ferrum-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ferrum}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ferrum}
+      POSTGRES_DB: ${POSTGRES_DB:-ferrum}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ferrum_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ferrum}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ferrum:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: ferrum
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${FERRUM_PORT:-3004}:3004"
+    environment:
+      FERRUM_HOST: 0.0.0.0
+      FERRUM_PORT: 3004
+      DATABASE_URL: postgres://${POSTGRES_USER:-ferrum}:${POSTGRES_PASSWORD:-ferrum}@postgres:5432/${POSTGRES_DB:-ferrum}
+      FERRUM_JWT_SECRET: ${FERRUM_JWT_SECRET:-change-me-in-production}
+      FERRUM_UPLOAD_DIR: /app/uploads
+      RUST_LOG: ferrum=info,tower_http=info
+    volumes:
+      - ferrum_uploads:/app/uploads
+
+volumes:
+  ferrum_pgdata:
+  ferrum_uploads:

@@ -1,0 +1,19 @@
+[package]
+name = "ferrum-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core PostgreSQL models, config, error handling, migrations, and WebSocket events for Ferrum"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+rand = "0.8"
+sha2 = "0.10"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"

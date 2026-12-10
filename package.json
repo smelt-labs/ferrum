@@ -1,0 +1,12 @@
+{
+  "name": "ferrum-monorepo",
+  "private": true,
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build:web": "npm --workspace=apps/web run build",
+    "build:server": "cargo build --release -p ferrum-server",
+    "build": "npm run build:web && npm run build:server",
+    "dev:server": "cargo run -p ferrum-server"
+  }
+}
